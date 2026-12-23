@@ -14,13 +14,16 @@
     device, customer, UTC start, topology, health, counts and sample flag.
     Health precedence: Critical > Review > Unknown > Good. One record per target.
     Keep both files together. Use unique paths per device and assessment.
-    Fleet reporting is separate. Exclude IsDemo records from live summaries.
+    Fleet reporting is separate. ExecutiveVersion 2 adds finding groups, sampled performance, coverage and prior health to the existing summary schema. Exclude IsDemo records from live summaries.
     English Junos CLI output is expected. A snapshot covers only returned members.
     Use -CommandList to audit the collection plan without connecting.
 .EXAMPLE
-    .\Invoke-JunosHealthCheck-v5.ps1 -Demo -Path C:\Temp -KeepHtml
+    .\Invoke-JunosHealthCheck-v10.ps1 -Demo -Path C:\Temp -KeepHtml
 .EXAMPLE
-    .\Invoke-JunosHealthCheck-v5.ps1 -Device 192.0.2.10 -Credential (Get-Credential) -IncludeCounters
+    .\Invoke-JunosHealthCheck-v10.ps1 -Device 192.0.2.10 -CustomerName "Nisbets" -Credential (Get-Credential) -IncludeCounters
+.PARAMETER CustomerName
+    Customer name shown in the report attribution and summary JSON. Supply the exact name
+    for customer-facing reports. If omitted, the report indicates no customer was specified.
 .PARAMETER Path
     Output directory only, default C:\Temp. Created if missing. Hostname from
     show version sets the base name. On SSH failure use the target IP or a
@@ -35,7 +38,24 @@
 .PARAMETER IncludeBgp
     Include a BGP peer summary when dynamic routing is in scope.
 .PARAMETER IncludeCounters
-    Additional filtered extensive interface query. May cost more on large devices.
+    Defaults on. Repeated filtered extensive queries can cost more on large devices.
+    Use -IncludeCounters:$false to omit them. Optical diagnostics run separately.
+.PARAMETER Mode
+    Standard observes for 5 minutes, Quick for 30 seconds, Extended for 10 minutes.
+    Setup, slow queries and PDF generation may add time. Demo skips the delay.
+.PARAMETER ObservationMinutes
+    Custom 1 to 10 minute window instead of Mode.
+.PARAMETER SampleSeconds
+    Compatibility option. Select the entire window in seconds, 5 to 600.
+    Polling uses one sequential SSH session. CPU and sessions every 15 seconds,
+    interfaces and creation rates every 30, optics, cluster, hardware and SPU
+    every minute. The command list displays the allowed queries once per key.
+.PARAMETER NoHistory
+    Skip local comparison and history writes. Otherwise keep up to 12 observations
+    in History beside the reports. Use one directory per customer. Use -Force for
+    recurring runs with existing reports. No history is saved on SSH failure or in demo.
+.PARAMETER SkipOptics
+    Omit optical diagnostics when the platform does not support them.
 .PARAMETER KeepHtml
     Also save a sanitised static HTML report next to the PDF. Raw CLI stays temporary.
 .PARAMETER Force
@@ -52,17 +72,19 @@ param(
  [ValidateSet('Auto','Standalone','Cluster','VirtualChassis')][string]$Topology='Auto',
  [string[]]$ExpectedUp=@(),
  [ValidateRange(0,255)][int[]]$ExpectedMembers=@(),
- [switch]$IncludeCounters, [switch]$IncludeBgp,
+ [switch]$IncludeCounters=$true, [switch]$NoHistory, [switch]$SkipOptics,
+ [ValidateSet('Quick','Standard','Extended')][string]$Mode='Standard',
+ [ValidateRange(1,10)][int]$ObservationMinutes,
+ [ValidateRange(5,600)][int]$SampleSeconds, [switch]$IncludeBgp,
  [ValidateRange(5,180)][int]$TimeoutSeconds=30,
  [string]$Path='C:\Temp', [string]$BrowserPath, [switch]$KeepHtml, [switch]$Force
 )
+$ErrorActionPreference='Stop'
 $spass = Get-Content C:\Users\NOC-User\Documents\JuniperMonitor\Script\ekey.enc | ConvertTo-SecureString
 $Credential = [PSCredential]::new('kcoombes',$spass)
-$ErrorActionPreference='Stop'
 if ($Demo) {
     $Device='lab-edge-01'
     $ExpectedUp=@('ge-0/0/0','ge-0/0/1')
-    $IncludeCounters=$true
     if (!$CustomerName) { $CustomerName='Example customer' }
 }
 if ($ExpectedMembers.Count -and $Topology -notin @('VirtualChassis','Auto')) { throw 'ExpectedMembers requires VirtualChassis or Auto.' }
@@ -77,6 +99,7 @@ $plan=[ordered]@{
  storageDetail='show system storage detail'
  cores='show system core-dumps'
  sessions='show security flow session summary'
+ creation='show security monitoring'
  spu='show security monitoring performance spu'
  fpc='show chassis fpc'
  ntp='show ntp associations'
@@ -86,9 +109,19 @@ if ($Topology -in @('Auto','Cluster')) { $plan['cluster']='show chassis cluster 
 if ($Topology -in @('Auto','VirtualChassis')) { $plan['vc']='show virtual-chassis status' }
 if ($Topology -in @('Auto','Cluster')) { $plan['links']='show chassis cluster interfaces' }
 if ($IncludeBgp) { $plan['bgp']='show bgp summary' }
+$elapsed=0
+$duration=@{Quick=30;Standard=300;Extended=600}[$Mode]
+if (@($PSBoundParameters.Keys | Where-Object { $_ -in @('Mode','ObservationMinutes','SampleSeconds') }).Count -gt 1) { throw 'Choose one duration parameter.' }
+if ($ObservationMinutes) { $duration=60*$ObservationMinutes }
+if ($SampleSeconds) { $duration=$SampleSeconds }
+$samples=New-Object System.Collections.ArrayList
+$cadence=[ordered]@{engine=15;sessions=15;creation=30;interfaces=30;counters=30;optics=60;environment=60;cluster=60;links=60;spu=60}
 if ($IncludeCounters) {
-    $plan['counters']='show interfaces extensive | match "Physical interface:|Input errors:|Output errors:|Errors:|Carrier transitions:"'
+    $query='show interfaces extensive | match "Physical interface:|Logical interface:|Speed:|Input bytes|Output bytes|Statistics last cleared|Last flapped|Input packets|Output packets|Input errors:|Output errors:|Errors:|Carrier transitions:|[Ee]rrors:|Drops:|Runts:|Giants:"'
+    $plan.Insert(1,'baseline',$query)
 }
+if (!$SkipOptics) { $plan['optics']='show interfaces diagnostics optics' }
+if ($IncludeCounters) { $plan['counters']=$query }
 foreach ($key in @($plan.Keys)) { $plan[$key] += ' | no-more' }
 if ($CommandList) { $plan.Values; return }
 if ([string]::IsNullOrWhiteSpace($Path)) { $Path='C:\Temp' }
@@ -113,6 +146,7 @@ if (!$BrowserPath -or ![IO.File]::Exists($BrowserPath)) { throw 'Specify -Browse
 $started=[DateTimeOffset]::Now
 $outputs=@{}
 if ($Demo) {
+    $elapsed=$duration
     $plan.Remove('storageDetail')
     $outputs=ConvertFrom-Json -InputObject @'
 {
@@ -129,10 +163,12 @@ if ($Demo) {
  "vc": "!!Unsupported on sample device",
  "links": "Control link status: Up\nFabric link status: Up",
  "cluster": "Cluster ID: 1\nRedundancy group: 0 , Failover count: 1\nnode0 100 primary no no None\nnode1 1 secondary no no None\nRedundancy group: 1 , Failover count: 2\nnode0 100 primary yes no None\nnode1 1 secondary yes no None",
- "counters": "Physical interface: ge-0/0/0, Enabled, Physical link is Up\n Input errors:\n Errors: 12, Drops: 0, Framing errors: 0\n Output errors:\n Carrier transitions: 2, Errors: 0, Drops: 0",
+ "counters": "Physical interface: ge-0/0/0, Enabled, Physical link is Up\nStatistics last cleared: Never\nInput packets : 200000\nOutput packets : 200000\nInput errors:\n Errors: 23, Drops: 0, Framing errors: 23\nOutput errors:\n Carrier transitions: 2, Errors: 0, Drops: 0\nPhysical interface: ge-0/0/1, Enabled, Physical link is Up\nStatistics last cleared: Never\nInput packets : 200000\nOutput packets : 200000\nInput errors:\n Errors: 13, Drops: 0, Framing errors: 13\nOutput errors:\n Carrier transitions: 2, Errors: 0, Drops: 0\n",
  "sessions": "node0:\nSessions-in-use: 124000\nMaximum-sessions: 1000000\nnode1:\nSessions-in-use: 122000\nMaximum-sessions: 1000000",
  "cores": "node0:\n-rw-r--r-- 1 root wheel 1849777 Dec 14 07:09 /var/tmp/rpd.core.0.gz\n-rw-r--r-- 1 root wheel 1912345 Dec 02 08:12 /var/tmp/rpd.core.1.gz\nnode1:\n/var/crash/*core*: No such file or directory",
- "spu": "node0:\nFPC 0 PIC 0\n0: 10  1: 11  2: 12  3: 13  4: 14  5: 15\n6: 16  7: 17  8: 18  9: 10  10: 11  11: 12\n12: 13  13: 14  14: 15  15: 16  16: 17  17: 18\n18: 10  19: 11  20: 12  21: 13  22: 14  23: 15\n24: 16  25: 17  26: 18  27: 10  28: 11  29: 12\n30: 13  31: 14  32: 15  33: 16  34: 17  35: 18\n36: 10  37: 11  38: 12  39: 13  40: 14  41: 15\n42: 16  43: 17  44: 18  45: 10  46: 11  47: 12\n48: 13  49: 14  50: 15  51: 16  52: 17  53: 18\n54: 10  55: 11  56: 12  57: 13  58: 14  59: 15\nnode1:\nFPC 0 PIC 0\n0: 14  1: 15  2: 16  3: 17  4: 18  5: 19\n6: 20  7: 21  8: 22  9: 14  10: 15  11: 16\n12: 17  13: 18  14: 19  15: 20  16: 21  17: 22\n18: 14  19: 15  20: 16  21: 17  22: 18  23: 19\n24: 20  25: 21  26: 22  27: 14  28: 15  29: 16\n30: 17  31: 18  32: 19  33: 20  34: 21  35: 22\n36: 14  37: 15  38: 16  39: 17  40: 18  41: 19\n42: 20  43: 21  44: 22  45: 14  46: 15  47: 16\n48: 17  49: 18  50: 19  51: 20  52: 21  53: 22\n54: 14  55: 15  56: 16  57: 17  58: 18  59: 19"
+ "spu": "node0:\nFPC 0 PIC 0\n0: 10  1: 11  2: 12  3: 13  4: 14  5: 15\n6: 16  7: 17  8: 18  9: 10  10: 11  11: 12\n12: 13  13: 14  14: 15  15: 16  16: 17  17: 18\n18: 10  19: 11  20: 12  21: 13  22: 14  23: 15\n24: 16  25: 17  26: 18  27: 10  28: 11  29: 12\n30: 13  31: 14  32: 15  33: 16  34: 17  35: 18\n36: 10  37: 11  38: 12  39: 13  40: 14  41: 15\n42: 16  43: 17  44: 18  45: 10  46: 11  47: 12\n48: 13  49: 14  50: 15  51: 16  52: 17  53: 18\n54: 10  55: 11  56: 12  57: 13  58: 14  59: 15\nnode1:\nFPC 0 PIC 0\n0: 14  1: 15  2: 16  3: 17  4: 18  5: 19\n6: 20  7: 21  8: 22  9: 14  10: 15  11: 16\n12: 17  13: 18  14: 19  15: 20  16: 21  17: 22\n18: 14  19: 15  20: 16  21: 17  22: 18  23: 19\n24: 20  25: 21  26: 22  27: 14  28: 15  29: 16\n30: 17  31: 18  32: 19  33: 20  34: 21  35: 22\n36: 14  37: 15  38: 16  39: 17  40: 18  41: 19\n42: 20  43: 21  44: 22  45: 14  46: 15  47: 16\n48: 17  49: 18  50: 19  51: 20  52: 21  53: 22\n54: 14  55: 15  56: 16  57: 17  58: 18  59: 19",
+ "baseline": "Physical interface: ge-0/0/0, Enabled, Physical link is Up\nStatistics last cleared: Never\nInput packets : 100000\nOutput packets : 200000\nInput errors:\n Errors: 12, Drops: 0, Framing errors: 12\nOutput errors:\n Carrier transitions: 2, Errors: 0, Drops: 0\nPhysical interface: ge-0/0/1, Enabled, Physical link is Up\nStatistics last cleared: Never\nInput packets : 100000\nOutput packets : 200000\nInput errors:\n Errors: 13, Drops: 0, Framing errors: 13\nOutput errors:\n Carrier transitions: 2, Errors: 0, Drops: 0\n",
+ "optics": "Physical interface: ge-0/0/0\n Laser receiver power : 0.032 mW / -15.0 dBm\n Laser rx power low warning threshold : 0.040 mW / -14.0 dBm\n Laser rx power low warning : On\nPhysical interface: ge-0/0/1\n Laser receiver power : 0.2 mW / -7.0 dBm\n Laser rx power low warning threshold : 0.040 mW / -14 dBm\n Laser rx power low warning : Off"
 }
 '@
 } else {
@@ -148,38 +184,86 @@ if ($Demo) {
             $plan.Clear()
             Write-Warning "No verified SSH session for $Device. Recording an Unknown assessment. Check access, credentials, host trust and reachability."
         }
-        foreach ($key in @($plan.Keys)) {
-            if ($key -in @('sessions','spu') -and $outputs['version'] -notmatch '(?im)^\s*Model:\s*(?:v?srx|csrx)') {
-                $plan.Remove($key)
-                continue
+        if (!$connectionFailed) {
+            function Read-JunosSample([string]$key) {
+                $command=$null
+                Write-Verbose $plan[$key]
+                try {
+                    $command=$session.Session.CreateCommand($plan[$key])
+                    $command.CommandTimeout=[timespan]::FromSeconds($TimeoutSeconds)
+                    $answer=[string]$command.Execute()
+                    if ($answer.Length -gt 8000000) { return '!!Output exceeds analysis limit' }
+                    if ($key -in @('vc','cluster') -and "$answer $($command.Error)" -match '(?i)(?:chassis cluster|virtual.chassis)(?: is)? (?:not enabled|disabled|not configured|not running)') { return 'Grouping feature not enabled' }
+                    if ($command.ExitStatus -gt 0 -or $command.Error) {
+                        if ($key -in @('storage','storageDetail') -and $answer -match '\d+\s*%\s+/') { return ($answer + "`nerror: incomplete storage response") }
+                        if ("$answer $($command.Error)" -match 'denied|permission|authorized') { return '!!Permission denied' }
+                        return '!!Device rejected query or returned an error'
+                    }
+                    return $answer
+                } catch { return '!!SSH query failed or timed out' }
+                finally { if ($command) { $command.Dispose() } }
             }
-            if ($key -eq 'storageDetail' -and ($outputs['storage'] -match '(?im)^\s*\S+\s+[-\d.,]+[kmgtpeib]*\s+[-\d.,]+[kmgtpeib]*\s+[-\d.,]+[kmgtpeib]*\s+\d+\s*%\s+/' -or $outputs['storage'] -match 'permission denied|not authorized|access denied')) {
-                $plan.Remove($key)
-                continue
+            $outputs.version=Read-JunosSample 'version'
+            $isFirewall=$outputs.version -match '(?im)^\s*Model:\s*(?:v?srx|csrx)'
+            if (!$isFirewall) { foreach ($k in 'sessions','spu','creation') { $plan.Remove($k) } }
+            if ($plan.Contains('cluster')) {
+                $outputs.cluster=Read-JunosSample 'cluster'
+                if ($outputs.cluster -notmatch '(?im)Redundancy group\s*:\s*\d+|^\s*Cluster ID:\s*[1-9]\d*') { $plan.Remove('links') }
             }
-            # Only collect cluster link state once the device reports a cluster.
-            if ($key -eq 'links' -and $outputs['cluster'] -notmatch '(?im)Redundancy group\s*:\s*\d+|^\s*Cluster ID:\s*[1-9]\d*') {
-                $plan.Remove('links')
-                continue
+            $jobs=New-Object System.Collections.ArrayList
+            $once=New-Object System.Collections.Queue
+            foreach ($k in @($plan.Keys)) {
+                if ($k -in @('version','baseline')) { continue }
+                if ($k -eq 'cluster' -and !$plan.Contains('links')) { continue }
+                if (!$cadence.Contains($k)) { $once.Enqueue($k); continue }
+                $step=$cadence[$k]
+                # SPU reports its previous minute. First sample at one minute or at the end of Quick.
+                $first=0
+                if ($k -eq 'spu') { $first=[math]::Min(60,$duration) }
+                for ($due=$first; $due -lt $duration; $due+=$step) {
+                    $null=$jobs.Add([pscustomobject]@{key=$k;due=$due;step=$step})
+                }
+                if ($k -ne 'spu' -or $duration -le 60 -or $duration%60 -eq 0) {
+                    $null=$jobs.Add([pscustomobject]@{key=$k;due=$duration;step=$step})
+                }
             }
-            $command=$null
-            Write-Verbose -Message ($plan[$key])
-            try {
-                $command=$session.Session.CreateCommand($plan[$key])
-                $command.CommandTimeout=[timespan]::FromSeconds($TimeoutSeconds)
-                $answer=$command.Execute()
-                if ($key -in @('vc','cluster') -and "$answer $($command.Error)" -match '(?i)(?:chassis cluster|virtual.chassis)(?: is)? (?:not enabled|disabled|not configured|not running)') {
-                    $outputs[$key]='Grouping feature not enabled'
-                } elseif ($key -in @('storage','storageDetail') -and $answer.Length -le 8000000 -and $answer -match '\d+\s*%\s+/' -and ($command.ExitStatus -gt 0 -or $command.Error)) {
-                    $outputs[$key]=$answer + "`nerror: incomplete storage response"
-                } elseif ($command.ExitStatus -gt 0 -or $command.Error) {
-                    $outputs[$key]=if ("$answer $($command.Error)" -match 'denied|permission|authorized') { '!!Permission denied' } else { '!!Device rejected query or returned an error' }
-                } elseif ($answer.Length -gt 8000000) { $outputs[$key]='!!Output exceeds analysis limit' }
-                else { $outputs[$key]=[string]$answer }
-            } catch {
-                $outputs[$key]='!!SSH query failed or timed out'
-                Write-Warning "Query failed for $key. Check account permissions and connection."
-            } finally { if ($command) { $command.Dispose() } }
+            $queue=@($jobs | Sort-Object due,step,key)
+            $timer=[Diagnostics.Stopwatch]::StartNew()
+            $pos=0
+            $disabled=@{}
+            $timeouts=@{}
+            $size=0L
+            while ($pos -lt $queue.Count -or $once.Count) {
+                if ($pos -lt $queue.Count -and $timer.Elapsed.TotalSeconds -ge $queue[$pos].due) {
+                    $job=$queue[$pos]; $pos++; $k=$job.key
+                    $start=$timer.Elapsed.TotalSeconds
+                    $text=$null
+                    if ($disabled[$k]) { $text='!!Probe stopped after rejection, repeated timeouts or size limit' }
+                    elseif ($start -ge ($job.due+$job.step)) { $text='!!Missed time slot' }
+                    elseif ($size -ge 48000000) { $text='!!Sampling memory limit reached' }
+                    else {
+                        $text=Read-JunosSample $k
+                        if ($text -match '(?im)^(!!Permission|!!Device rejected|!!Output exceeds|syntax error|unknown command|error:|permission denied)') { $disabled[$k]=$true }
+                        if ($text -like '!!SSH query*') {
+                            $timeouts[$k]=1+[int]$timeouts[$k]
+                            if ($timeouts[$k] -ge 2) { $disabled[$k]=$true }
+                        } else { $timeouts[$k]=0 }
+                        $size+=$text.Length
+                    }
+                    $mid=($start+$timer.Elapsed.TotalSeconds)/2
+                    $null=$samples.Add([pscustomobject]@{k=$k;due=$job.due;t=[math]::Round($mid,3);raw=$text})
+                    if ($k -eq 'counters' -and $job.due -eq 0) { $outputs.baseline=$text }
+                    if (!$outputs.ContainsKey($k) -or ($text -and $text -notmatch '^!!')) { $outputs[$k]=$text }
+                } elseif ($once.Count) {
+                    $k=$once.Dequeue()
+                    if ($k -eq 'storageDetail' -and $outputs.storage -match '(?im)\d+\s*%\s+/|permission denied|not authorized|access denied') { $plan.Remove($k); continue }
+                    $outputs[$k]=Read-JunosSample $k
+                } else {
+                    $wait=[math]::Ceiling(1000*($queue[$pos].due-$timer.Elapsed.TotalSeconds))
+                    if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
+                }
+            }
+            $elapsed=[math]::Round($timer.Elapsed.TotalSeconds,1)
         }
     } finally { if ($session) { Remove-SSHSession -SessionId $session.SessionId | Out-Null } }
 }
@@ -208,7 +292,23 @@ $summaryPath=[IO.Path]::ChangeExtension($pdf,'summary.json')
 $web=[IO.Path]::ChangeExtension($pdf,'html')
 if (![IO.Directory]::Exists([IO.Path]::GetDirectoryName($pdf))) { throw 'Output directory must exist.' }
 if (!$Force -and ([IO.File]::Exists($summaryPath) -or [IO.File]::Exists($pdf) -or ($KeepHtml -and [IO.File]::Exists($web)))) { throw 'Output already exists. Choose another path or use -Force.' }
+$historyDir=Join-Path $folder 'History'
+$historyFile=Join-Path $historyDir ($baseName+'.history.json')
+$previous=''
+$useHistory=(!$NoHistory -and !$connectionFailed -and !$Demo)
+if ($useHistory -and [IO.File]::Exists($historyFile)) {
+    try {
+        $previous=[IO.File]::ReadAllText($historyFile,[Text.Encoding]::UTF8)
+        $null=ConvertFrom-Json -InputObject $previous -ErrorAction Stop
+    } catch {
+        $useHistory=$false
+        $previous=''
+        Write-Warning 'History was unreadable and will be preserved. Continuing without comparison.'
+    }
+}
 $payload=@{
+ samples=@($samples); duration=$duration; cadence=$cadence;
+ previous=$previous; elapsed=$elapsed; sshPort=$Port; historyEnabled=$useHistory;
  connectionFailed=$connectionFailed;
  device=$Device; customer=$CustomerName; demo=[bool]$Demo; topology=$Topology
  ports=@($ExpectedUp); members=@($ExpectedMembers); commands=$plan; data=$outputs
@@ -257,6 +357,7 @@ footer{justify-content:space-between;margin-bottom:8px}code{font-size:11px}body{
 .card:focus-visible{outline:2px solid #527c9c}
 .matrix th:not(:first-child),.matrix td:not(:first-child){text-align:center}
 @media print{.tip{display:none!important}.matrix td,.matrix th{padding:6px 4px}}
+.trace{break-inside:avoid;padding:10px;border-radius:8px;background:#f4f8f6;margin:10px 0}.plot{display:flex;align-items:center;font-size:10px;color:#456}.plot span{width:65px}.plot svg{width:85%}
 </style></head><body><main id="top"></main>
 <script>
 'use strict';
@@ -267,7 +368,7 @@ const pill=n=>'<span class="pill s'+n+'">'+names[n]+'</span>';
 const ids=['top','platform','capacity','network','members','files','scope'];
 const titles=['Executive overview','Platform & alarms','Capacity & resources','Connectivity & time','Topology & members','Filesystems','Coverage & method'];
 const disks=[],crashes=[],capacity=[],portStates=new Map();
-const title={storageDetail:'Storage detail',cores:'Crash evidence',bgp:'BGP routing',spu:'Traffic processor',sessions:'Session table',links:'Cluster links',version:'Device identity',uptime:'System uptime',system:'System alarms',chassis:'Chassis alarms',environment:'Environment',engine:'Routing Engine',storage:'Storage',ntp:'Time synchronisation',fpc:'Forwarding cards',interfaces:'Interface state',cluster:'Chassis cluster',vc:'Virtual Chassis',counters:'Interface errors'};
+const title={creation:"Session creation",baseline:"Initial counters",optics:"Optical diagnostics",storageDetail:'Storage detail',cores:'Crash evidence',bgp:'BGP routing',spu:'Traffic processor',sessions:'Session table',links:'Cluster links',version:'Device identity',uptime:'System uptime',system:'System alarms',chassis:'Chassis alarms',environment:'Environment',engine:'Routing Engine',storage:'Storage',ntp:'Time synchronisation',fpc:'Forwarding cards',interfaces:'Interface state',cluster:'Chassis cluster',vc:'Virtual Chassis',counters:'Interface errors'};
 const put=(g,k,n,v,a='')=>{rows.push({g,k,n,v,a});if(a&&n>=2)action.push({n,k,a,g})};
 const track=(k,v,lo,hi,a)=>{
  if(!Number.isFinite(v)||v<0||v>100)return;
@@ -299,9 +400,439 @@ if(clusterFound&&vcFound)put(4,'Discovery',2,'Both cluster and Virtual Chassis s
 if(!clusterFound&&!vcFound){
  put(4,'Discovery',forcedSingle?1:single?0:1,forcedSingle?'Discovery disabled by explicit selection.':single?'Junos reports the relevant grouping feature is disabled.':'No supported membership table confirmed the topology. Check command access, software and device context.');
 }
+// Compare individual physical counters. Never add a breakdown to its parent total.
+const rules={
+ 'framing errors':'Invalid frames can require retransmission. Inspect both ends of the physical path.',
+ 'crc errors':'Check the receive path, cabling and peer transmitter for frame corruption.',
+ 'fcs errors':'Check the physical path and compare frame integrity at the peer.',
+ 'runts':'Short frames were received. Check the upstream sender and physical path.',
+ 'giants':'Oversized frames were received. Compare maximum frame sizes at both ends.',
+ 'mtu errors':'Compare MTU settings along the service path before proposing a change.',
+ 'resource errors':'Check forwarding resources and buffer availability during peak demand.',
+ 'drops':'Check queue congestion and traffic bursts. Drops alone do not identify damaged cabling.',
+ 'carrier transitions':'The link returned to service during sampling. Check change records and link stability.',
+ 'errors':'Check the detailed interface statistics and peer counters to isolate the error type.'
+};
+const records=[],opticRows=[],observations=[],metricRows=[],optics=new Map();
+function readCounters(text){
+ const result=new Map();let cur,dir='';
+ for(let s of text.split(/\r?\n/)){
+  s=s.trim();
+  if(/^Physical interface:/i.test(s)){
+   const id=s.match(/^Physical interface:\s*([\w/.:\-]+)/i)?.[1];
+   cur=null;dir='';
+   if(!id||! /^(?:(?:ge|xe|et|fe|mge)-[\d/]+(?::\d+)?|(?:ae|reth|em|fxp|me)\d+)$/i.test(id))continue;
+   if(result.has(id)){result.get(id).ambiguous=true;continue}
+   cur={bytes:{},speed:0,fields:new Map(),packets:{},clear:'',flap:''};result.set(id,cur);continue;
+  }
+  if(/^Logical interface:|^(node|member|fpc)\d+:/i.test(s))cur=null;
+  if(!cur)continue;
+  const mark=s.match(/^(Statistics last cleared|Last flapped)\s*:\s*(.*)/i);
+  if(mark){cur[/flapped/i.test(mark[1])?'flap':'clear']=mark[2].split(' (')[0].slice(0,50);continue}
+  const speed=s.match(/Speed:\s*([\d.]+)\s*([kmgt]?)b(?:ps|\/s)/i);
+  if(speed)cur.speed=+speed[1]*({'':.000001,k:.001,m:1,g:1000,t:1000000}[speed[2].toLowerCase()]);
+  const bytes=s.match(/^(Input|Output) bytes\s*:\s*([\d,]+)/i);
+  if(bytes){cur.bytes[bytes[1].toLowerCase()]=BigInt(bytes[2].replace(/,/g,''));continue}
+  const pk=s.match(/^(Input|Output) packets\s*:\s*([\d,]+)/i);
+  if(pk){cur.packets[pk[1].toLowerCase()]=BigInt(pk[2].replace(/,/g,''));continue}
+  const heading=s.match(/^(Input|Output) errors\s*:\s*/i);
+  if(heading){dir=heading[1].toLowerCase();s=s.slice(heading[0].length)}
+  if(!dir)continue;
+  for(const x of s.matchAll(/(?:^|,\s*)([a-z ]+?)\s*:\s*([\d,]+)(?=,\s*[a-z]|\s*$)/gi)){
+   const field=x[1].trim().toLowerCase();
+   if(!Object.hasOwnProperty.call(rules,field))continue;
+   const key=dir+' '+field;
+   if(cur.fields.has(key))cur.ambiguous=true;
+   cur.fields.set(key,BigInt(x[2].replace(/,/g,'')));
+  }
+ }
+ return result;
+}
+function readOptics(text){
+ let id='',lane='',entry;
+ for(const raw of text.split(/\r?\n/)){
+  const s=raw.trim(),header=s.match(/^Physical interface:\s*([\w/:.-]+)/i);
+  if(header){id=header[1];lane='';entry={values:[],flags:[],seen:false};optics.set(id,entry);continue}
+  if(!entry)continue;
+  const l=s.match(/^Lane\s+(\d+)/i);
+  if(l){lane='lane '+l[1];continue}
+  const pair=s.match(/^(.+?)\s*:\s*(.+)$/);
+  if(!pair)continue;
+  const [,label,value]=pair;
+  if(/(?:warning|alarm)$/i.test(label)&&/^(?:on|off)$/i.test(value)){
+   entry.seen=true;
+   if(/^on$/i.test(value))entry.flags.push((lane+' '+label).trim());
+  }
+  if(!/rx power|receiver power|receive power/i.test(label))continue;
+  const db=value.match(/(-?\d+(?:\.\d+)?)\s*dBm/i);
+  if(!db)continue;
+  if(/low warning threshold/i.test(label))entry.limit=+db[1];
+  else if(!/threshold|alarm|warning/i.test(label))entry.values.push([lane,+db[1]]);
+ }
+}
+function interpretOptics(add){
+ let covered=0,alerts=0,unrated=0;
+ for(const [id,o] of optics){
+  const live=portStates.get(id)==='up/up'||d.ports.includes(id);
+  const weakest=o.values.sort((a,b)=>a[1]-b[1])[0];
+  const margin=weakest&&Number.isFinite(o.limit)?+(weakest[1]-o.limit).toFixed(2):null;
+  o.low=o.flags.some(f=>/rx power low|receiver power low|receive power low/i.test(f))||(margin!==null&&margin<0);
+  const active=o.flags.filter(f=>live||!/rx power low|receiver power low|receive power low|loss of signal/i.test(f));
+  o.flagged=active.length>0||(live&&o.low);
+  if(o.seen||margin!==null)covered++;
+  else unrated++;
+  if(o.flagged)alerts++;
+  if(o.flagged||o.low||o.flags.length||margin!==null&&margin<=1||records.some(a=>a.id===id)){
+   opticRows.push([id+(weakest?.[0]?' '+weakest[0]:''),weakest?weakest[1]+' dBm':'Unknown',margin===null?'-':o.limit+' dBm',margin===null?'-':margin+' dB',o.flags.join(', ')||(o.low?'Below warning level':margin!==null&&margin<=1?'Near low warning':'No active flag seen')]);
+  }
+ }
+ if(covered)add(alerts?2:0,alerts+' optical exceptions requiring review across '+covered+' interpreted interfaces.','Check the indicated optical channel and peer. Confirm the expected service before replacing hardware.');
+ const absent=[...portStates].filter(([id,state])=>state==='up/up'&&/^(xe|et)-/.test(id)&&!optics.has(id)).map(x=>x[0]);
+ if(absent.length||unrated)add(1,unrated+' interfaces lack usable thresholds or status. '+absent.length+' active xe/et ports without optical data. '+absent.slice(0,6).join(', ')+'. Some media do not support diagnostics.');
+}
+function compareCounters(add){
+ const a=readCounters(clean('baseline')),b=readCounters(clean('counters'));
+ let compared=0,gaps=0,increasing=0,stable=0;
+ for(const id of new Set([...a.keys(),...b.keys()])){
+  const x=a.get(id),y=b.get(id);
+  const keys=new Set([...(x?.fields.keys()||[]),...(y?.fields.keys()||[])]);
+  if(!keys.size){if(d.ports.includes(id))gaps++;continue}
+  let invalid=!x||!y||x.ambiguous||y.ambiguous||x.clear!==y.clear||!d.elapsed;
+  if(!invalid)invalid=[...keys].some(k=>y.fields.get(k)<x.fields.get(k))||['input','output'].some(k=>y.packets[k]<x.packets[k]);
+  if(invalid){gaps++;records.push({id,invalid:true});continue}
+  let incomplete=false;
+  for(const key of keys){
+   const first=x.fields.get(key),last=y.fields.get(key);
+   if(first===undefined||last===undefined){incomplete=true;continue}
+   const [dir,...rest]=key.split(' '),type=rest.join(' ');
+   const delta=last-first;
+   compared++;
+   if(delta>0n)increasing++;
+   if(!last)continue;
+   if(!delta)stable++;
+   const packets=x.packets[dir]!==undefined&&y.packets[dir]!==undefined?y.packets[dir]-x.packets[dir]:null;
+   records.push({id,key,dir,type,first,last,delta,packets,clear:y.clear,flap:y.flap});
+  }
+  if(incomplete){gaps++;records.push({id,invalid:true})}
+ }
+ if(compared)add(increasing?2:0,increasing+' of '+compared+' comparable counters increased over approximately '+d.elapsed+' seconds. '+stable+' non-zero counters were unchanged.','Review the affected links and repeat during normal peak traffic. Check peer statistics before attributing a cause.');
+ if(gaps||!compared)add(1,'Comparison incomplete for '+gaps+' interfaces. A missing sample, duplicate, decrease or changed clear time prevents a reliable delta.');
+}
+function networkEvidence(){
+ const ordered=records.slice().sort((a,b)=>Number(!!b.delta)-Number(!!a.delta));
+ for(const id of new Set(ordered.map(r=>r.id))){
+  const group=ordered.filter(r=>r.id===id),moving=group.filter(r=>r.delta>0n);
+  const details=moving.filter(r=>r.type!=='errors');
+  const damaged=moving.some(r=>r.dir==='input'&&/framing|crc|fcs/.test(r.type));
+  const low=optics.get(id)?.low;
+  if(damaged&&low){
+   observations.push([id,'Frame integrity errors increased while receive power was low. Traffic may need retransmission.','Inspect the receive path, connectors and peer transmitter. Confirm the signal level at both ends.','Moderate']);
+  }
+  for(const type of new Set((details.length?details:moving).map(r=>r.type))){
+   if(damaged&&low&&/framing|crc|fcs/.test(type))continue;
+   observations.push([id,type+' increased during collection.',rules[type],'Cause unconfirmed']);
+  }
+ }
+ return ordered.map(r=>{
+  if(r.invalid)return [r.id,'Incomplete','-','-','Unknown','Check counter continuity'];
+  const ratio=r.packets>0n&&r.type==='errors'?Number(r.delta)*1e6/Number(r.packets):null;
+  return [r.id,r.key,r.first.toString(),r.last.toString(),r.delta?'+'+r.delta:'Unchanged',r.type==='carrier transitions'?r.flap||'-':r.packets===null?'-':r.packets.toLocaleString('en-GB')+(ratio===null?'':' / '+ratio.toLocaleString('en-GB',{maximumSignificantDigits:3})+' per million')];
+ });
+}
+
+if(d.demo&&d.duration&&!d.connectionFailed&&!d.samples?.length){
+ d.samples=[];
+ for(const [k,step] of Object.entries(d.cadence)){
+  if(!d.commands[k])continue;
+  let total=0;
+  for(let time=k==='spu'?Math.min(d.duration,60):0;time<=d.duration;time=Math.min(time+step,d.duration)){
+   let raw=d.data[k]||'',j=Math.floor(time/step);
+   if(k==='engine')raw=raw.replace('Idle 82','Idle '+(j===4?4:80-Math.round(7*Math.sin(j))));
+   if(k==='sessions')raw=raw.replace('124000',String(124000+1000*(j%5)));
+   if(k==='creation')raw='node0:\nSession Creation Per Second: '+(210+(j%4)*32);
+   if(k==='counters'){
+    total+=j===0?0:j===3?3400000000:650000000;
+    raw=d.data.baseline.replace('100000',String(100000+100000*j)).replaceAll('12,',time>=Math.min(90,d.duration)?'23,':'12,').replace('Framing errors: 12',time>=Math.min(90,d.duration)?'Framing errors: 23':'Framing errors: 12').replace('Input packets','Speed: 1000mbps\nInput bytes: '+total+'\nOutput bytes: '+(total/2)+'\nInput packets');
+   }
+   d.samples.push({k,raw,t:time,due:time});
+   if(time===d.duration)break;
+  }
+  d.data[k]=d.samples[d.samples.length-1].raw;
+ }
+ d.elapsed=d.duration;
+}
+// The same renderer processes live and synthetic observations. Missing slots remain gaps.
+const timeline=d.samples||[],rolling=timeline.length>0;
+const measured=new Map(),coverage=[],signals=[],linksOverTime=[],io=[],errorRuns=[],newMetrics=[];
+const num=x=>+x.toFixed(2);
+// Presentation only. Keep original units and numeric values for history and assessment.
+function displayScale(unit,values){
+ if(unit===' Mbps'){
+  const largest=Math.max(...values.map(Math.abs));
+  if(largest>=1000)return {factor:.001,unit:' Gbps',digits:2};
+  if(largest>0&&largest<.0001)return {factor:1000000,unit:' bps',digits:2};
+  if(largest>0&&largest<.1)return {factor:1000,unit:' kbps',digits:2};
+ }
+ return {factor:1,unit,digits:unit===''?0:unit==='%'||unit===' C'?1:2};
+}
+function displayNumber(v,digits){
+ // Normalise negative zero before rendering.
+ return Number(v.toFixed(digits)).toFixed(digits);
+}
+function displayValue(v,scale){
+ return displayNumber(v*scale.factor,scale.digits)+scale.unit;
+}
+function displayComparison(old,current,unit,uncertain){
+ const scale=displayScale(unit,[old,current]);
+ const before=Number((old*scale.factor).toFixed(scale.digits));
+ const after=Number((current*scale.factor).toFixed(scale.digits));
+ if(before===after&&!uncertain)return null;
+ const change=Number((after-before).toFixed(scale.digits));
+ const suffix=unit==='%'?' percentage points':scale.unit;
+ return [displayNumber(before,scale.digits)+scale.unit,displayNumber(after,scale.digits)+scale.unit,uncertain?'Possible reset':(change>0?'+':'')+displayNumber(change,scale.digits)+suffix];
+}
+function statsOf(points){
+ const a=points.map(p=>p.v).sort((x,y)=>x-y);
+ return {min:a[0],peak:a[a.length-1],avg:num(a.reduce((s,x)=>s+x,0)/a.length),p95:a[Math.ceil(.95*a.length)-1]};
+}
+function readLoad(key,raw,emit){
+ let node='',slot='RE',seen=false,index=0,part='',lane='',port='',chip='',idx=0;
+ let group='',labels=new Set(),sp=new Map();
+ function send(name,v,unit='%',detail=''){
+  if(!labels.has(name)&&Number.isFinite(v)&&(unit!=='%'||v>=0&&v<=100)){labels.add(name);emit(name,v,unit,detail)}
+ }
+ function flush(){
+  if(sp.size>=5){
+   const x=[...sp.values()];
+   send((node||'Local ')+'SPU '+(part||'local')+' '+(++index),num(x.reduce((s,n)=>s+n,0)/x.length),'%',{count:x.length,peak:Math.max(...x)});
+  }
+  sp.clear();
+ }
+ for(let line of raw.split(/\r?\n/)){
+  line=line.trim();let m;
+  if((m=line.match(/^((?:node|member|fpc|re)\d+)\s*:$/i))){flush();node=m[1]+' ';slot='RE';seen=false;index=0;part='';idx=0;chip='';continue}
+  if(key==='engine'){
+   if(/^Routing Engine status/i.test(line))seen=false;
+   if((m=line.match(/^Slot\s+(\d+)/i))){slot='RE '+m[1];seen=false}
+   if((m=line.match(/^(Idle|Memory utilization)\s*:?\s*([\d.]+)\s*(?:%|percent)/i))){
+    if(/^Idle/i.test(m[1])){if(!seen)send(node+slot+' CPU',100-Number(m[2]));seen=true}
+    else send(node+slot+' memory',+m[2]);
+   }
+  }else if(key==='spu'){
+   if(/^(FPC|PIC)\s*[:\d]/i.test(line)){flush();part=line.slice(0,30);continue}
+   if(/^([0-9]{1,2}:\s*\d{1,3}%?\s*)+$/.test(line))for(const x of line.matchAll(/(\d+):\s*(\d+)/g)){
+    if(sp.has(+x[1]))flush();
+    if(+x[1]<60&&+x[2]<=100)sp.set(+x[1],+x[2]);
+   }
+  }else if(key==='creation'){
+   if(/^FPC\b/i.test(line))chip=line.slice(0,22)+' ';
+   if((m=line.match(/^(?:new sessions\s*\/\s*(?:sec|second)|session creation (?:per second|rate))(?:\s*\([^)]*\))?\s*:\s*([\d,]+)/i)))send(node+chip+'Creation '+(++idx),Number(m[1].replace(/,/g,'')),'/s');
+  }else if(key==='environment'&&(m=line.match(/^(.*?)\s+OK\s+(-?\d+(?:\.\d+)?)\s+degrees C/i)))send(node+m[1],+m[2],' C');
+  else if(key==='optics'){
+   if((m=line.match(/^Physical interface:\s*(\S+)/i))){port=m[1];lane=''}
+   if((m=line.match(/^Lane\s+(\d+)/i)))lane=' lane '+m[1];
+   if(port&&!/alarm|warning|threshold/i.test(line)&&(m=line.match(/(?:rx power|receiver power|receive power).*?(-?\d+(?:\.\d+)?)\s*dBm/i)))send(port+lane,+m[1],' dBm');
+  }
+ }
+ flush();
+ if(key==='sessions')for(const block of raw.split(/(?=^(?:node|fpc)\d+\s*:)/im)){
+  const label=block.match(/^((?:node|fpc)\d+)\s*:/i)?.[1]||'Local';
+  const val=re=>Number(block.match(re)?.[1]?.replace(/,/g,''));
+  const used=val(/Sessions[- ]in[- ]use\s*:\s*([\d,]+)/i),limit=val(/Maximum[- ]sessions\s*:\s*([\d,]+)/i);
+  if(limit>0)send(label+' sessions',100*used/limit,'%',used.toLocaleString('en-GB')+' of '+limit.toLocaleString('en-GB'));
+ }
+}
+function inspectSamples(){
+ const schedules=new Map(),states=new Map(),exceptions=new Map();
+ for(const s of timeline){
+  if(!schedules.has(s.k))schedules.set(s.k,[]);
+  schedules.get(s.k).push(s);
+ }
+ function recordState(id,v,g){
+  if(states.has(id)&&states.get(id)!==v)exceptions.set(id,[g,'Changed during observation from '+states.get(id)+' to '+v+'.']);
+  states.set(id,v);
+ }
+ for(const [key,list] of schedules){
+  const g=['engine','sessions','spu','creation'].includes(key)?2:['cluster','links'].includes(key)?4:key==='environment'?1:3;
+  let got=0;
+  for(const s of list){
+   const raw=String(s.raw||'').trim();
+   if(!raw||/^(?:!!|error:|syntax error|unknown command|invalid command)|permission denied|not authorized|---\(more/im.test(raw))continue;
+   let ok=false;
+   readLoad(key,raw,(label,v,unit,detail)=>{
+    ok=true;
+    const id=key+'|'+label;
+    if(!measured.has(id))measured.set(id,{key,label,unit,g,total:list.length,points:[]});
+    measured.get(id).points.push({v,t:s.t,due:s.due,detail});
+   });
+   if(key==='counters'){s.parsed=readCounters(raw);ok=s.parsed.size>0}
+   if(key==='interfaces')for(const m of raw.matchAll(/^\s*((?:ge|xe|et|fe|mge)-[\d/:]+|(?:ae|reth|fxp|em|me)\d+)\s+(up|down)\s+(up|down|unknown)\b/gim)){
+    ok=true;recordState(m[1]+' link',m[2]+'/'+m[3],3)
+   }
+   if(key==='cluster')for(const block of raw.split(/Redundancy group\s*:\s*/i).slice(1)){
+    const id='Group '+block.match(/^\d+/)?.[0];
+    const count=block.match(/Failover count:\s*(\d+)/i)?.[1];
+    if(count)recordState(id+' failovers',count,4);
+    for(const m of block.matchAll(/^\s*(node\d+)\s+(?:\d+|-)\s+(\S+)\s+\S+\s+\S+\s+([^\n]+)/gim)){
+     ok=true;recordState(id+' '+m[1],m[2]+' / '+m[3].trim(),4);
+    }
+   }
+   if(key==='links')for(const m of raw.matchAll(/(Control|Fabric) link status\s*:\s*(up|down)/gi)){
+    ok=true;recordState(m[1]+' link',m[2],4);
+   }
+   if(key==='environment'&&/\bOK\b|failed|critical/i.test(raw)){
+    ok=true;
+    for(const line of raw.split('\n'))if(/\b(failed|fault|critical|not spinning|shutdown|not ok|high temperature|warning)\b/i.test(line))exceptions.set('Hardware state',[1,line.trim().slice(0,120)]);
+   }
+   if(key==='optics'&&/Physical interface:/i.test(raw)){
+    let port='';
+    for(const l of raw.split('\n')){
+     const h=l.match(/Physical interface:\s*(\S+)/i);if(h)port=h[1];
+     if(/(?:warning|alarm)\s*:\s*(on|off)/i.test(l))ok=true;
+     if(port&&/(?:warning|alarm)\s*:\s*on/i.test(l)&&(!/power low|loss of signal/i.test(l)||portStates.get(port)==='up/up'||d.ports.includes(port)))exceptions.set(port+' optical warning',[3,l.trim().slice(0,120)]);
+    }
+   }
+   if(ok)got++;
+  }
+  const valid=list.filter(s=>s.raw&&!s.raw.startsWith('!!'));
+  coverage.push([title[key]||key,got+' / '+list.length,Math.round(100*got/list.length)+'%',valid.length?valid[0].t.toFixed(1)+' - '+valid[valid.length-1].t.toFixed(1)+' s':'-']);
+  if(got<list.length&&key!=='creation'&&key!=='counters'&&got>0)put(g,title[key]+' coverage',1,got+' of '+list.length+' scheduled samples interpreted. Missing samples can conceal short events.');
+ }
+ for(const [k,[g,v]] of exceptions){
+  if(!rows.some(r=>r.g===g&&r.n>=2&&(r.k===k||r.v.includes(v)||k.endsWith(' optical warning')&&optics.get(k.split(' ')[0])?.flagged)))put(g,k,2,v,'Check maintenance records and the affected path or component before concluding that service was interrupted.');
+ }
+ for(const m of measured.values()){
+  const a=m.points,limit=m.label.endsWith(' memory')?85:80;
+  const b=statsOf(a);Object.assign(m,b);
+  const high=a.filter(x=>x.v>=limit).length;
+  m.high=high;
+  if(m.unit==='%'){
+   const enough=a.length>=Math.ceil(.8*m.total)&&!a.some(x=>x.detail?.count<60);
+   const n=a.length>=2&&enough&&b.avg>=95?3:b.avg>=limit||high>=Math.max(2,Math.ceil(a.length*.25))?2:!enough||a.length<2&&m.key!=='spu'?1:0;
+   const detail=m.key==='spu'?' Highest individual reading '+Math.max(...a.map(x=>x.detail.peak))+'%.':m.key==='sessions'?' Latest '+a[a.length-1].detail+'.':'';
+   const note=n>=2?'Repeated or elevated demand reduces headroom.':!enough?'Partial evidence.':high?'Brief elevation observed. Check at peak demand.':'No sustained pressure detected in these readings.';
+   put(2,m.label,n,b.avg+'% mean, '+b.peak+'% peak. '+high+' of '+a.length+' at or above '+limit+'%. '+note+detail,'Compare sustained demand with normal peak usage and available capacity.');
+   bars.push({k:m.label,v:b.avg,n});
+   if(n>=2)capacity.push([m.label,num(100-b.avg)+'% mean unused','Check load under representative peak demand.']);
+  }
+  if(m.unit!=='%'&&m.key!=='creation')signals.push([m.g,m.label,displayValue(b.min,displayScale(m.unit,[b.min])),displayValue(b.peak,displayScale(m.unit,[b.peak])),displayValue(b.peak-b.min,displayScale(m.unit,[b.peak-b.min])),a.length]);
+  if(a.length>=2&&a.length/m.total>=.8){
+   newMetrics.push([m.g,m.label+' mean',b.avg,m.unit,'window'],[m.g,m.label+' peak',b.peak,m.unit,'window']);
+  }
+ }
+ if(schedules.has('counters'))intervals(schedules.get('counters'));
+}
+function intervals(list){
+ const gaps=new Set(),ports=new Map(),runs=new Map(),invalid=new Set(),touch=new Set();
+ for(let i=1;i<list.length;i++){
+  const a=list[i-1],b=list[i],dt=b.t-a.t;
+  if(!a.parsed||!b.parsed||dt<1||dt>50)continue;
+  for(const id of new Set([...a.parsed.keys(),...b.parsed.keys()])){
+   const x=a.parsed.get(id),y=b.parsed.get(id);
+   if(!x||!y||x.ambiguous||y.ambiguous||x.clear!==y.clear||[...x.fields].some(([k,v])=>y.fields.get(k)<v)||['input','output'].some(k=>y.packets[k]<x.packets[k]||y.bytes[k]<x.bytes[k])){
+    invalid.add(id);continue;
+   }
+   const both=new Set([...x.fields.keys(),...y.fields.keys()]);
+   for(const k of both){
+    if(!x.fields.has(k)||!y.fields.has(k)){gaps.add(id);continue}
+    touch.add(id);
+    const tag=id+' '+k;
+    if(!runs.has(tag))runs.set(tag,{id,k,count:0,rises:0,delta:0n,seconds:0});
+    const r=runs.get(tag),change=y.fields.get(k)-x.fields.get(k);
+    r.count++;r.seconds+=dt;r.delta+=change;
+    if(change>0n)r.rises++;
+   }
+   for(const dir of ['input','output']){
+    if(x.bytes[dir]===undefined||y.bytes[dir]===undefined)continue;
+    const label=id+' '+(dir==='input'?'RX':'TX');
+    if(!ports.has(label))ports.set(label,{label,id,speed:y.speed,a:[],drops:0});
+    const p=ports.get(label);
+    if(x.speed!==y.speed||p.speed!==y.speed)p.speed=0;
+    const rate=Number(y.bytes[dir]-x.bytes[dir])*8/dt/1e6;
+    p.a.push({v:rate,t:b.t,due:b.due});
+    if(y.fields.get(dir+' drops')>x.fields.get(dir+' drops')&&x.speed&&y.speed===x.speed&&rate>=.8*x.speed)p.drops++;
+   }
+  }
+ }
+ let rising=0;
+ for(const r of runs.values()){
+  if(!r.rises){
+   if(r.count>=Math.ceil(.8*(list.length-1)))newMetrics.push([3,r.id+' '+r.k+' per minute',0,'/min','sampled']);
+   continue;
+  }
+  rising++;
+  const pattern=r.count===1?'One interval':r.rises===1?'Single burst':r.rises===r.count?'Every interval':'Intermittent';
+  errorRuns.push([r.id,r.k,'+'+r.delta,r.rises+' / '+r.count,pattern]);
+  if(r.count>=Math.ceil(.8*(list.length-1)))newMetrics.push([3,r.id+' '+r.k+' per minute',num(Number(r.delta)*60/r.seconds),'/min','sampled']);
+ }
+ const hasProblem=rows.some(r=>r.k===title.counters&&r.n>=2);
+ if(rising&&!hasProblem)put(3,'Interval changes',2,'Counters increased in comparable intervals.','Check the error pattern against peer readings.');
+ if(invalid.size){
+  for(let j=records.length-1;j>=0;j--)if(invalid.has(records[j].id))records.splice(j,1);
+  for(const id of invalid)records.push({id,invalid:true});
+  put(3,'Counter continuity',1,'Possible reset, missing port or discontinuity on '+[...invalid].slice(0,8).join(', ')+'. Only valid intervals were used.');
+ }
+ if(gaps.size)put(3,'Incomplete fields',1,gaps.size+' ports had inconsistent counter fields.');
+ if(list.some(s=>!s.parsed))put(3,'Interval coverage',1,'One or more counter polls were unavailable. Intervals across missing samples are excluded.');
+ if(!ports.size)put(3,'Bandwidth',1,'No matching byte counters for rate calculations.');
+ for(const p of ports.values()){
+  const b=statsOf(p.a),pct=p.speed?100*b.peak/p.speed:null;
+  const high=p.speed?p.a.filter(x=>x.v>=.8*p.speed).length:0;
+  p.peak=b.peak;p.pct=pct;
+  if(pct>105)put(3,p.label,1,'Calculated demand exceeds the reported speed. Verify timestamps and link speed.');
+  else if(p.drops||high>=Math.max(2,Math.ceil(p.a.length/4)))put(3,p.label,2,p.drops?'Drops and high utilisation coincided in '+p.drops+' intervals. Congestion is possible.':high+' busy intervals at or above 80% of port speed.','Check queue drops and the contracted circuit rate during peak demand.');
+  io.push(p);
+  if(p.a.length>=Math.ceil(.8*(list.length-1)))newMetrics.push([3,p.label+' average',p.a.reduce((sum,x)=>sum+x.v,0)/p.a.length,' Mbps','sampled'],[3,p.label+' peak',b.peak,' Mbps','sampled']);
+ }
+ io.sort((a,b)=>(b.pct||0)-(a.pct||0)||b.peak-a.peak);
+}
+function drawTrace(points,max,unit,caption,period){
+ const span=Math.max(1,d.elapsed,...points.map(x=>x.t)),px=x=>num(8+474*x.t/span),py=x=>num(76-68*x.v/max);
+ const graph=points.map((x,i)=>{
+  const prev=points[i-1];
+  const join=prev&&x.due-prev.due<=period;
+  return (join?'<line x1="'+px(prev)+'" y1="'+py(prev)+'" x2="'+px(x)+'" y2="'+py(x)+'" stroke="#337461" stroke-width="2"/>':'')+'<circle cx="'+px(x)+'" cy="'+py(x)+'" r="2.5" fill="'+(unit==='%'&&x.v>=80?'#b6742c':'#337461')+'"/>';
+ }).join('');
+ return '<div class="trace"><b>'+esc(caption)+'</b><div class="plot"><span>'+esc(max+unit)+'<br><br><br>0</span><svg viewBox="0 0 490 84" xmlns="http://www.w3.org/2000/svg"><path d="M8 8H482 M8 42H482 M8 76H482" fill="none" stroke="#d4e2de"/>'+graph+'</svg></div><small>Start to '+esc(num(span))+' seconds | '+points.length+' readings</small></div>';
+}
+function observedPage(g){
+ let out='';
+ const tab=(labels,values)=>table(labels,values.map(row=>row.map(esc)));
+ if(g===2){
+  const loads=[...measured.values()].filter(x=>x.g===2);
+  if(loads.length){
+   out+='<h3>Demand during observation</h3><p>Percentages describe utilisation. Creation rates are device-reported sessions per second. P95 is the 95th percentile: roughly 95% of returned readings are at or below this value. Processor windows are separate rolling minute averages.</p>';
+   out+=tab(['Resource','Samples','Min','Mean','P95','Peak'],loads.map(x=>[x.label,x.points.length+' / '+x.total,...[x.min,x.avg,x.p95,x.peak].map(v=>displayValue(v,displayScale(x.unit,[v])))]));
+   for(const kind of ['engine','sessions','spu','creation']){
+    const x=loads.filter(m=>m.key===kind&&m.points.length>1&&(kind!=='engine'||m.label.endsWith('CPU'))).sort((a,b)=>b.peak-a.peak)[0];
+    if(x)out+=drawTrace(x.points,x.unit==='%'?100:Math.max(1,Math.ceil(x.peak)),x.unit,x.label+' | peak '+num(x.peak)+x.unit,kind==='engine'||kind==='sessions'?15:kind==='spu'?60:30);
+   }
+  }
+ }
+ if(g===3){
+  if(io.length){
+   out+='<h3>Bandwidth by direction</h3><p>Highest observed utilisation first. RX means receive; TX means transmit. kbps, Mbps and Gbps are thousands, millions and billions of bits per second. These are interval averages. Port speed may exceed purchased capacity and short bursts can be missed. An unavailable speed prevents a percentage calculation.</p>';
+   out+=tab(['Port','Speed','Mean','Peak','Peak use','Intervals'],io.slice(0,12).map(x=>{
+    const mean=x.a.reduce((sum,p)=>sum+p.v,0)/x.a.length;
+    const scale=displayScale(' Mbps',[mean,x.peak]);
+    return [x.label,x.speed?displayValue(x.speed,displayScale(' Mbps',[x.speed])):'-',displayValue(mean,scale),displayValue(x.peak,scale),x.pct===null?'-':displayNumber(x.pct,1)+'%',x.a.length];
+   }));
+   if(io.length>12)out+='<p>Showing 12 of '+io.length+' directions. Exceptions are assessed across all measured ports.</p>';
+   if(io[0].a.length>1)out+=drawTrace(io[0].a,Math.max(1,Math.ceil(io[0].peak)),' Mbps',io[0].label+' | average throughput per interval',30);
+  }
+  if(errorRuns.length)out+='<h3>Error accumulation</h3><p>Intervals with increases are compared with valid intervals. Related counters can describe the same event.</p>'+tab(['Port','Counter','Increase','Intervals','Pattern'],errorRuns.slice(0,30));
+ }
+ const ranges=signals.filter(x=>x[0]===g).sort((a,b)=>parseFloat(b[4])-parseFloat(a[4]));
+ if(ranges.length)out+='<h3>'+(g===1?'Temperature':'Optical receive power')+' range</h3><p>Up to ten readings with the largest variation. Variation alone does not establish a fault.'+(g===3?' dBm is optical power relative to one milliwatt; dB expresses a relative change. A more negative dBm value means weaker light. Compare against the module limits.':'')+'</p>'+tab(['Sensor','Minimum','Maximum','Range','Samples'],ranges.slice(0,10).map(x=>x.slice(1)));
+ if(g===6)out+='<h3>Sampling coverage</h3><p>Interpreted polls divided by planned polls. Partial member coverage is possible. Times are approximate seconds from the observation start. Missed slots are not backfilled.</p>'+tab(['Check','Polls','Coverage','First / last attempt'],coverage)+'<p>These observations may miss peak business demand. Each routing engine uses the first returned idle value. A sustained mean of 95% is critical with sufficient readings. A mean above the review threshold or at least two elevated samples covering a quarter of readings warrants review. Below 80% sample coverage limits confidence. SPU windows may overlap. No failover or load test was performed.</p>';
+ return out;
+}
+
 for(const [key,cmd] of Object.entries(d.commands)){
+ if(key==='creation'){audit.push([esc(cmd),'Optional explicit rates only. See sampling coverage.']);continue}
+
  const t=String(d.data[key]||'').replace(/\r/g,'').trim(), lines=t.split('\n').map(x=>x.trim()).filter(Boolean);
- const g=['storage','storageDetail'].includes(key)?5:['engine','sessions','spu'].includes(key)?2:['bgp','ntp','interfaces','counters'].includes(key)?3:['vc','cluster','links'].includes(key)?4:1;
+ const g=['storage','storageDetail'].includes(key)?5:['engine','sessions','spu'].includes(key)?2:['bgp','ntp','interfaces','baseline','optics','counters'].includes(key)?3:['vc','cluster','links'].includes(key)?4:1;
  if(['vc','cluster'].includes(key)&&!(key==='vc'?vcFound:clusterFound)){
   const alternate=auto&&(clusterFound||vcFound||single);
   if(alternate&&!((key==='vc')&&d.members.length)){
@@ -533,24 +1064,27 @@ for(const [key,cmd] of Object.entries(d.commands)){
    const states=[...t.matchAll(new RegExp(kind+' link status\\s*:\\s*(up|down)\\b','gi'))].map(x=>x[1].toLowerCase());
    put(4,kind+' link',!states.length?1:states.includes('down')?2:0,states.join(', ')||'Link status unavailable','Confirm cluster cabling and redundancy before maintenance.');
   }break}
- case 'counters':{
-  let port='',direction='',read=0,bad=0;
-  for(const s of lines){
-   if(/^Physical interface:/i.test(s)){port=s.match(/:\s*([\w/:-]+)/)?.[1]||'';direction=''}
-   if(/^(Input|Output) errors:/i.test(s))direction=s.split(' ')[0];
-   const m=s.match(/(?:^|,\s*)Errors:\s*(\d+)/i);
-   if(port&&direction&&m){read++;if(+m[1]){bad++;issues.push([port,direction,m[1]])}}
-  }
-  if(read)add(bad?2:0,bad+' non-zero totals across '+read+' recognised directional counters.','Compare with a later reading to establish whether errors are increasing. No counters were reset.');
-  break}
+ case 'baseline':
+  if(!readCounters(t).size)reason='No recognised first sample';
+  break;
+ case 'optics':
+  readOptics(t);interpretOptics(add);break;
+ case 'counters':
+  compareCounters(add);break;
  }
  }catch{reason='Output could not be interpreted'}
  if(key==="vc"&&reason&&d.members.length)add(1,"Expected member list could not be verified.");
- if(!reason&&rows.length===before&&!['version','uptime'].includes(key))reason='Unrecognised output';
+ if(!reason&&rows.length===before&&!['version','uptime','baseline'].includes(key))reason='Unrecognised output';
  if(reason) add(1,reason);
  const partial=reason||rows.slice(before).some(r=>r.n===1);
  if(partial)unavailable++;
  audit.push([esc(cmd),esc(reason|| (partial?'Review coverage':'Parsed'))]);
+}
+if(rolling){
+ for(let i=rows.length-1;i>=0;i--)if(rows[i].g===2&&rows[i].n!==1)rows.splice(i,1);
+ for(let i=action.length-1;i>=0;i--)if(action[i].g===2)action.splice(i,1);
+ bars.length=0;capacity.length=0;
+ inspectSamples();
 }
 const assessed=disks.filter(x=>x.n!==null);
 if(!rows.some(x=>x.g===5))put(5,'Storage',1,'No usable readings.');
@@ -559,6 +1093,55 @@ if(assessed.length){
  if(absent.length)put(5,'Member coverage',1,'Storage could not be attributed to '+absent.join(', ')+'. Local rows do not establish peer capacity.');
  if(vcPresent>1&&new Set(assessed.map(x=>x.node)).size<vcPresent)put(5,'Member coverage',1,'Storage was not identified for every present switch.');
 }
+const series=[];
+function metric(g,k,v,unit='%',identity=''){
+ if(Number.isFinite(v))series.push({g,k,v,unit,identity});
+}
+if(!rolling)for(const b of bars)metric(2,b.k,b.v);
+for(const entry of newMetrics)metric(...entry);
+for(const x of assessed)metric(5,x.k,x.pct,'%',x.fs);
+if(rows.some(r=>r.k===title.cores&&r.n!==1))metric(1,'Crash files listed',crashes.length,'');
+for(const [id,value] of new Map(groupRows.map(x=>[x[0],x[5]])))if(/^\d+$/.test(value))metric(4,'Group '+id+' failovers',+value,'');
+for(const [id,x] of readCounters(clean('counters')))if(!x.ambiguous)for(const [key,v] of x.fields)if(key.endsWith(' errors')&&Number.isSafeInteger(Number(v)))metric(3,id+' '+key,Number(v),'',x.clear);
+const snapshot={utc:d.assessedUtc,precisionVersion:2,windowSeconds:d.elapsed,series,boot:boot.split(' (')[0]};
+const identity=JSON.stringify([d.customer||'',d.device,host,model,d.demo,d.sshPort||22]);
+let past=[];
+try{
+ const db=JSON.parse(d.previous||'null');
+ if(db?.identity===identity&&Array.isArray(db.samples))past=db.samples.filter(x=>x&&Date.parse(x.utc)<Date.parse(d.assessedUtc)&&Array.isArray(x.series)).slice(-11);
+}catch{}
+const previous=past[past.length-1],historyData={identity,samples:[...past,snapshot]};
+if(previous){
+ const map=new Map(previous.series.filter(x=>x&&Number.isFinite(x.v)).map(x=>[JSON.stringify([x.g,x.k,x.identity]),x.v]));
+ for(const m of series){
+  const old=map.get(JSON.stringify([m.g,m.k,m.identity]));
+  if(old===undefined||old===m.v)continue;
+  const uncertain=(m.g===3&&m.unit===''||m.g===4)&&(m.v<old||!snapshot.boot||snapshot.boot!==previous.boot);
+  const comparison=displayComparison(old,m.v,m.unit,uncertain);
+  if(comparison)metricRows.push([m.g,m.k,...comparison]);
+ }
+}
+const related=[];
+if(past.length>=2){
+ const older=past[past.length-2];
+ for(const m of series.filter(x=>x.unit==='%'&&(x.g===5||x.g===2))){
+  const prior=s=>s.series.find(x=>x&&x.g===m.g&&x.k===m.k&&x.identity===m.identity)?.v;
+  const a=prior(older),b=prior(previous);
+  if(Number.isFinite(a)&&Number.isFinite(b)&&a<b&&b<m.v&&m.v-a>=10){
+   related.push([m.g,m.k+' rose across three observations from '+displayNumber(a,1)+'% to '+displayNumber(b,1)+'% to '+displayNumber(m.v,1)+'% since '+older.utc+'. Check whether the change reflects normal variation or persistent growth.']);
+  }
+ }
+}
+for(const b of bars.filter(b=>/ CPU$/.test(b.k)&&b.v>=80)){
+ const node=b.k.match(/^node\d+/)?.[0];
+ const load=node&&bars.find(a=>a.k===node+' sessions');
+ if(load&&load.v>=80)related.push([2,b.k+' and session utilisation are both elevated on '+node+'. Compare traffic peaks with process load before attributing the CPU demand to connections.']);
+}
+for(const x of assessed.filter(x=>x.pct>=80&&/\/var$/.test(x.mount))){
+ if(crashes.some(c=>c[0]===x.node))related.push([5,x.k+' is under pressure and this member also lists crash files. Verify their mount and size before attributing storage use. Preserve support evidence.']);
+}
+if(rows.some(r=>/^(Fabric|Control) link$/.test(r.k)&&r.n>=2)&&metricRows.some(x=>x[0]===4&&x[4].startsWith('+')))related.push([4,'A cluster link is down and a failover count increased since the prior assessment. Compare event times before linking the two.']);
+
 function investigation(i,subset){
  let h='';
  const flagged=subset.filter(r=>r.n>=2);
@@ -591,15 +1174,30 @@ function investigation(i,subset){
  }
  if(i===3){
   const failedPorts=flagged.filter(r=>d.ports.includes(r.k)).map(r=>r.k);
-  const affected=[...new Set([...failedPorts,...issues.map(x=>x[0])])];
-  panel('Link and error investigation','An error count can predate the current link state. Compare the same direction on a later reading. Prioritise required links that are down.', ['Interface','Admin / link','Expected up','Recorded errors'],affected.map(port=>[port,portStates.get(port)||'Unavailable',d.ports.includes(port)?'Yes':'Unspecified',issues.filter(x=>x[0]===port).map(x=>x[1]+' '+x[2]).join(', ')||'No non-zero total seen']));
+  const evidence=networkEvidence();
+  panel('Link and error investigation','CRC (cyclic redundancy check) and FCS (frame check sequence) detect corrupted frames; MTU (maximum transmission unit) is a packet-size limit. Compare totals in the same direction. Subtotals can overlap. Unchanged means no increase was seen during the sample, even if a port was idle. The final column shows packets during sampling and aggregate errors per million packets, or the last link change for carrier transitions.', ['Port','Counter','Start','End','Change','Traffic / context'],evidence);
+  panel('Interpreting active errors','Counter changes are observations. Confidence refers to the suggested cause. Check actual service impact with the traffic owner.', ['Port','Observation and potential impact','Recommended investigation','Confidence'],observations);
+  panel('Optical evidence','dBm (decibels relative to one milliwatt) measures optical signal power; more negative values mean weaker light. dB describes a relative difference. The margin compares the weakest receive level with the module low warning threshold. A margin within 1 dB is advisory. Low light alone on an unused port is informational. Only returned ports are covered. On SRX clusters the query runs on the primary for redundancy group 0.', ['Port','Receive','Low warning','Margin','Diagnostic flags'],opticRows);
+  if(clusterFound){
+   const peers=[];
+   for(const r of records.filter(x=>x.type==='errors'&&x.id.includes('-0/'))){
+    const peer=records.find(x=>x.key===r.key&&x.id===r.id.replace('-0/','-7/')&&x.last===r.last);
+    if(peer&&/srx4[12]00/i.test(model))peers.push([r.id,peer.id,r.dir,r.last.toString()]);
+   }
+   panel('Matching peer totals','The corresponding ports have identical non-zero totals. Verify each port directly before treating the readings as independent incidents. Matching values alone cannot establish a shared cause.', ['Node 0','Node 1','Direction','Each total'],peers);
+  }
+  const cleared=[...new Set(records.filter(r=>!r.invalid&&r.clear).map(r=>r.clear))];
+  if(cleared.length===1)h+='<p class="small">Last counter clear reported where available: '+esc(cleared[0])+'.</p>';
+  const unchanging=records.filter(r=>!r.invalid&&!r.delta);
+  if(unchanging.length)h+='<p class="note">Unchanged historical totals are informational. A short sample cannot rule out an intermittent issue. Compare under representative traffic before scheduling work.</p>';
+  if(failedPorts.length)panel('Required links','Confirm peer availability and the alternate service path.', ['Interface','Admin / link'],failedPorts.map(port=>[port,portStates.get(port)||'Unavailable']));
   if(flagged.some(r=>r.k===title.ntp)){
    const peers=clean('ntp').split('\n').map(s=>s.trim().replace(/^[+*ox#~\-]/,'').split(/\s+/)).filter(a=>a.length>=10&&/^\d+$/.test(a[2])&&/^[0-7]+$/.test(a[6]));
-   panel('Time source investigation','Zero reach means no replies are recorded in the recent polling window. If replies are present, check source selection and clock quality.', ['Source','Stratum','Reach (octal)','Offset as listed'],peers.map(a=>[a[0],a[2],a[6],a[8]]));
+   panel('Time source investigation','NTP (Network Time Protocol) synchronises clocks. Stratum indicates distance from a reference clock; reach is a record of recent responses, expressed in base eight (octal). Zero reach means no replies are recorded in the recent polling window. If replies are present, check source selection and clock quality.', ['Source','Stratum','Reach (octal)','Offset as listed'],peers.map(a=>[a[0],a[2],a[6],a[8]]));
   }
   if(flagged.some(r=>r.k===title.bgp)){
    const peers=clean('bgp').split('\n').map(s=>s.trim().split(/\s+/)).filter(a=>/^[a-f\d:.]+$/i.test(a[0])&&/[.:]/.test(a[0])&&/^\d+$/.test(a[1])&&/^(Idle|Active|Connect|OpenSent|OpenConfirm|IdleTest|IdleAdmin)$/i.test(a[a.length-1]));
-   panel('Routing peer investigation','Check whether these peers are expected to exchange routes. A peer state alone does not confirm a loss of traffic.', ['Peer','Remote AS','State'],peers.map(a=>[a[0],a[1],a[a.length-1]]));
+   panel('Routing peer investigation','BGP (Border Gateway Protocol) exchanges routes between networks. AS (autonomous system) identifies a routing domain. Check whether these peers are expected to exchange routes. A peer state alone does not confirm a loss of traffic.', ['Peer','Remote AS','State'],peers.map(a=>[a[0],a[1],a[a.length-1]]));
   }
  }
  if(i===4&&flagged.length){
@@ -617,17 +1215,19 @@ function investigation(i,subset){
  if(i===5){
   panel('Storage pressure','Compare the same mount on each member. The margin uses the reported percentage, which may be rounded. Free space on another member cannot relieve this mount.', ['Location','Free','Margin to 95%','Other members','Check first'],assessed.filter(x=>x.n>=2).sort((a,b)=>b.pct-a.pct).map(x=>[x.k,x.free,x.pct>=95?'Threshold reached':+(95-x.pct).toFixed(1)+' percentage points',assessed.filter(y=>y.node!==x.node&&y.mount===x.mount).map(y=>y.node+' '+y.pct+'%').join(', ')||'No comparison',/\/var(\/|$)/.test(x.mount)?'Log retention and diagnostic files. Preserve incident evidence.':/\/config$/.test(x.mount)?'Configuration archives and available rollback space.':'Update staging space and growth since the previous review.']));
  }
+ for(const [,note] of related.filter(x=>x[0]===i))h+='<p class="note">'+esc(note)+'</p>';
+ if(previous)panel('Change since previous assessment','Compared with '+previous.utc+' (UTC). Only changes visible at the displayed precision are listed. Bandwidth units are consistent within each row.'+(i===3?' dBm measures optical power; dB expresses a relative change. RX and TX mean receive and transmit.':'')+' Differences use displayed values. Totals may include resets. These comparisons do not change the rating.'+(previous.precisionVersion===2?'':' Earlier bandwidth averages may have been rounded before storage.'), ['Measure','Previous','Current','Difference'],metricRows.filter(x=>x[0]===i).map(x=>x.slice(1)));
  return h;
 }
 const inventory=[vcRows.length?vcPresent+' present of '+vcRows.length+' listed VC members':'',membersSeen.size?membersSeen.size+' distinct cluster nodes listed':''].filter(Boolean).join(' | ');
 const guide=[
  '',
- 'Active alarms and failed hardware can reduce resilience before users notice an outage. Healthy equipment reports normal sensors and no active alarms. Investigate major alarms promptly. A crash file alone does not establish an ongoing fault.',
- 'The control processor manages the device. On supported firewalls the traffic processors handle live traffic, and each connection uses session capacity. Lower usage leaves room for peaks. Review CPU or sessions from 80% and memory from 85%. At 95% confirm the reading promptly.',
- 'Working links carry traffic and a selected time source keeps incident records aligned. A required link down is urgent. Spare ports may legitimately be down. Rising error totals across repeated checks are more useful than a single cumulative count.',
- 'Redundancy allows a peer to take over during a fault. Look for the intended members and complementary roles, with working control and fabric links on a cluster. Missing peers or failed monitoring can reduce failover protection. No failover was attempted.',
+ 'Active alarms and failed hardware can reduce resilience before users notice an outage. Healthy equipment reports normal sensors and no active alarms. Investigate major alarms promptly. A crash file alone does not establish an ongoing fault. FPC (Flexible PIC Concentrator) identifies forwarding hardware or a line-card slot; PIC (Physical Interface Card) identifies port hardware.',
+ 'The Routing Engine (RE) controls the device; CPU (central processing unit) utilisation measures processor demand. On supported firewalls the Services Processing Unit (SPU) handles live traffic, and each connection uses session capacity. Lower usage leaves room for peaks. Review CPU or sessions from 80% and memory from 85%. Review sustained pressure. A brief peak alone does not establish a capacity problem.',
+ 'Working links carry traffic and a selected time source keeps incident records aligned. A required link down is urgent. Spare ports may legitimately be down. Rising error totals across repeated checks are more useful than a single cumulative count. NTP (Network Time Protocol) synchronises clocks; BGP (Border Gateway Protocol) exchanges network routes. RX and TX mean receive and transmit. Optical power is measured in dBm (decibels relative to one milliwatt); more negative values mean weaker signals. Compare with the module limits.',
+ 'Redundancy allows a peer to take over during a fault. Look for the intended members and complementary roles, with working control and fabric links on a cluster. Missing peers or failed monitoring can reduce failover protection. No failover was attempted. VC means Virtual Chassis, where multiple switches operate as one logical device.',
  'Free space supports logging, updates and recovery. The /var area commonly holds logs and diagnostic files. Below 80% used leaves more headroom. Review from 80% and prioritise from 95%. Check availability on each member before scheduling upgrades.',
- 'Good means the returned readings passed these checks. Unknown means evidence is missing or needs context. Review calls for investigation. Critical calls for prompt verification of service impact. These ratings are screening guidance, not a service guarantee.'
+ 'Good means the returned readings passed these checks. Unknown means evidence is missing or needs context. Review calls for investigation. Critical calls for prompt verification of service impact. These ratings are screening guidance, not a service guarantee. SSH (Secure Shell) provides the encrypted management connection; UTC (Coordinated Universal Time) is a common time reference.'
 ];
 const link=(i,label=titles[i],cls='')=>'<a class="'+cls+'" href="#'+ids[i]+'">'+esc(label)+'</a>';
 const back=i=>'<div class="buttons">'+link(0,'Return to overview')+(i?link(i-1,'< Previous section','btn'):'')+(i<6?link(i+1,'Next section >','btn'):'')+'</div>';
@@ -639,10 +1239,79 @@ if(failed){
 }
 const stats=names.map((_,i)=>rows.filter(r=>r.n===i).length);
 const health=names[stats[3]?3:stats[2]?2:stats[1]?1:0];
-const record={SchemaVersion:1,ConnectionStatus:d.demo?"Demo":failed?"Failed":"Connected",ReportFile:d.reportFile,DeviceName:host||d.device,OverallHealth:health,Customer:d.customer||'',Target:d.device,AssessedUtc:d.assessedUtc,Topology:d.topology,IsDemo:!!d.demo,Counts:Object.fromEntries(names.map((name,i)=>[name,stats[i]]))};
+const record={SchemaVersion:1,ConnectionStatus:d.demo?"Demo":failed?"Failed":"Connected",ObservationSeconds:failed?0:d.elapsed,ReportFile:d.reportFile,DeviceName:host||d.device,OverallHealth:health,Customer:d.customer||'',Target:d.device,AssessedUtc:d.assessedUtc,Topology:d.topology,IsDemo:!!d.demo,Counts:Object.fromEntries(names.map((name,i)=>[name,stats[i]]))};
+// Executive fields are additive, so the existing schema-1 reader remains usable.
+// All primary ratings come from the assessment rows used in the PDF.
+const categoryDefinitions=[
+ ['interface-errors','Active interface errors','Inspect increasing error and drop counters, compare with peer readings and traffic demand.'],
+ ['optics','Optical concerns','Check optical flags and signal levels on the affected ports and peer transceivers.'],
+ ['resource','Resource pressure','Compare sustained CPU, memory, session and processor load with representative business demand.'],
+ ['bandwidth','Bandwidth pressure','Review busy directions, queue drops and contracted capacity.'],
+ ['redundancy','Resilience concerns','Verify intended membership, monitored links and standby readiness before maintenance.'],
+ ['storage','Filesystem capacity','Review free space, log growth and upgrade staging requirements.'],
+ ['crash','Crash evidence','Review file dates, possible processes and incident records. Preserve evidence.'],
+ ['hardware','Platform and hardware','Investigate active alarms, power, cooling and forwarding hardware.'],
+ ['connectivity','Connectivity and time','Check required paths, routing peers and time synchronisation.'],
+ ['collection','Assessment unavailable','Restore management access and repeat collection.']
+];
+function category(r){
+ if(r.g===6)return 'collection';
+ if(r.g===5)return 'storage';
+ if(r.g===4)return 'redundancy';
+ if(r.g===2)return 'resource';
+ if(r.g===1)return r.k===title.cores?'crash':'hardware';
+ if(r.g===3){
+  if(r.k===title.counters||r.k==='Interval changes')return 'interface-errors';
+  if(/optic/i.test(r.k))return 'optics';
+  if(/ (RX|TX)$/.test(r.k)||r.k==='Bandwidth')return 'bandwidth';
+  return 'connectivity';
+ }
+ return null;
+}
+const categories=[];
+for(const [id,label,recommendation] of categoryDefinitions){
+ const hits=rows.filter(r=>category(r)===id&&r.n>=2);
+ // An unreachable target is a coverage concern. Crash files are potential
+ // stability evidence, not confirmed outage events.
+ if(id==='collection'&&failed)hits.push({n:1,k:'SSH connection',v:'No verified session.'});
+ if(hits.length)categories.push({Id:id,Label:label,Priority:names[Math.max(...hits.map(r=>r.n))],Count:hits.length,Recommendation:recommendation,Evidence:hits.slice(0,4).map(r=>({Check:r.k,Observation:r.v.slice(0,240)}))});
+}
+const pctMetrics=[];
+if(!failed)for(const m of measured.values()){
+ if(m.unit!=='%'||!m.points.length)continue;
+ const rating=rows.find(r=>r.g===2&&r.k===m.label)?.n;
+ const type=m.key==='engine'?(m.label.endsWith(' memory')?'Memory':'CPU'):m.key==='sessions'?'Sessions':m.key==='spu'?'SPU':null;
+ if(!type)continue;
+ pctMetrics.push({Type:type,Resource:m.label,Mean:m.avg,Peak:m.peak,P95:m.p95,Rating:names[rating??1],Samples:m.points.length,Planned:m.total});
+}
+const performance=[];
+for(const type of ['CPU','Memory','Sessions','SPU']){
+ const best=pctMetrics.filter(x=>x.Type===type).sort((a,b)=>names.indexOf(b.Rating)-names.indexOf(a.Rating)||b.Mean-a.Mean||b.Peak-a.Peak)[0];
+ if(best)performance.push(best);
+}
+let planned=0,interpreted=0;
+if(!failed)for(const c of coverage){
+ const pair=c[1].match(/^(\d+) \/ (\d+)$/);
+ // Optional creation-rate query may be unsupported; report separately.
+ if(c[0]===title.creation||!pair)continue;
+ interpreted+=+pair[1];planned+=+pair[2];
+}
+const priorHealth=previous&&names.includes(previous.health)?{OverallHealth:previous.health,AssessedUtc:previous.utc}:null;
+record.ExecutiveVersion=2;
+record.Executive={
+ Findings:categories,
+ Performance:performance,
+ Sampling:planned?{Interpreted:interpreted,Planned:planned}:null,
+ CrashFiles:failed||!rows.some(r=>r.k===title.cores&&r.n!==1)?null:crashes.length,
+ PreviousHealth:failed?null:priorHealth
+};
+snapshot.health=health;
+
 const summary=failed?'Connection unsuccessful':stats[3]?'Immediate review recommended':stats[2]?'Follow-up recommended':stats[1]?'Assessment incomplete':'No exceptions detected in assessed checks';
-const stamp=(d.demo?'SAMPLE   /   ':'')+(d.customer||d.device)+'   |   '+d.stamp;
-let html='<header><div class="tag">'+(d.demo?'SAMPLE DATA   /   ':'')+'JUNOS &nbsp; / &nbsp; READ-ONLY HEALTH REVIEW</div><h1>'+esc(d.customer||host||d.device)+'</h1>'+esc([host||d.device,model,release,d.topology,inventory].filter(Boolean).join('   |   '))+'<br><small>'+esc(d.stamp)+' | Single observation</small></header><nav>'+ids.slice(1).map((_,i)=>link(i+1)).join('')+'</nav>';
+const reportCustomer=String(d.customer||'').trim()||'Customer not specified';
+const attribution='Generated by Kubus Professional Services for '+reportCustomer;
+const stamp=(d.demo?'SAMPLE   /   ':'')+'Kubus Professional Services | '+reportCustomer+' | '+d.stamp;
+let html='<header><div class="tag">'+(d.demo?'SAMPLE DATA   /   ':'')+'JUNOS &nbsp; / &nbsp; READ-ONLY HEALTH REVIEW</div><h1>'+esc(d.customer||host||d.device)+'</h1>'+esc([host||d.device,model,release,d.topology,inventory].filter(Boolean).join('   |   '))+'<br><small>'+esc(attribution)+' | '+esc(d.stamp)+''+(failed?'':' | '+esc(d.elapsed)+' s observation')+'</small></header><nav>'+ids.slice(1).map((_,i)=>link(i+1)).join('')+'</nav>';
 const order=[3,2,1,0],areas=failed?[6]:[1,2,3,4,5];
 const countIn=(g,n)=>rows.filter(r=>r.g===g&&r.n===n).length;
 const byRating=n=>areas.filter(g=>countIn(g,n)).map(g=>titles[g]+' ('+countIn(g,n)+')');
@@ -670,12 +1339,12 @@ for(let i=1;i<=6;i++){
    }
    const missing=[...new Set(disks.map(x=>x.node))].filter(node=>!disks.some(x=>x.node===node&&/^\/(?:\.mount\/)?(?:junos\/)?var\/?$/.test(x.mount)));
    if(missing.length)html+='<p>'+esc(missing.join(', '))+' did not list a separate /var mount. It may share another filesystem. No separate usage was assumed.</p>';
-   if(disks.some(x=>x.n===null))html+='<p class="small">Info means excluded from threshold ratings. These include temporary, virtual and image filesystems. Some normally show 100% usage. Confirm their purpose before interpreting them as capacity issues.</p>';
+   if(disks.some(x=>x.n===null))html+='<p class="small">Info means excluded from threshold ratings. These include temporary, virtual and image filesystems. tmpfs is a memory-backed temporary filesystem. Some normally show 100% usage. Confirm their purpose before interpreting them as capacity issues.</p>';
   }else html+='<p>No filesystem data could be assessed. Verify the output of <code>show system storage</code> with the same read-only account.</p>';
  }
  if(i===1)html+=table(['Device','Observed value'],[['SSH target',esc(d.device)],...info.filter(x=>x[0]!=='Storage scope').map(x=>x.map(esc))]);
  if(i===2){
- html+='<p>CPU is calculated from the first idle reading per recognised engine. Session bars show the fraction of the reported connection limit in use.</p>'+bars.map(b=>'<div class="bar"><span>'+esc(b.k)+'</span><div class="track"><div style="width:'+b.v+'%;background:'+['#527c9c','','#bf873c','#ae4746'][b.n]+'"></div></div><b>'+b.v+'%</b></div>').join('')+'<p class="small">'+esc(info.find(x=>x[0]==='Storage scope')?.[1]||'')+'</p>';
+ if(!rolling)html+='<p>CPU is calculated from the first idle reading per recognised engine. Session bars show the fraction of the reported connection limit in use.</p>'+bars.map(b=>'<div class="bar"><span>'+esc(b.k)+'</span><div class="track"><div style="width:'+b.v+'%;background:'+['#527c9c','','#bf873c','#ae4746'][b.n]+'"></div></div><b>'+b.v+'%</b></div>').join('')+'<p class="small">'+esc(info.find(x=>x[0]==='Storage scope')?.[1]||'')+'</p>';
  }
  if(i===4){
   html+='<h3>'+esc(d.topology)+'</h3><p>'+esc(inventory||'No member inventory confirmed.')+'</p>';
@@ -688,11 +1357,16 @@ for(let i=1;i<=6;i++){
  const subset=rows.filter(r=>r.g===i).sort((a,b)=>b.n-a.n);
  const detail=i===5?subset.filter(r=>!assessed.some(x=>x.k===r.k)):subset;
  if(detail.length)html+=table(['Check','Rating','Observed evidence'],detail.map(r=>[esc(r.k),pill(r.n),esc(r.v)]));
+ if(rolling)html+=observedPage(i);
  html+=investigation(i,subset);
  const steps=[...new Set(subset.filter(r=>r.n>=2&&r.a).map(r=>r.a))];
  if(steps.length)html+='<h3>Follow-up</h3><ul>'+steps.map(a=>'<li>'+esc(a)+'</li>').join('')+'</ul>';
  }else{
  html+='<p>Read-only operational queries on one SSH endpoint. Coverage depends on platform, software, permissions and CLI format. A parsed command can still omit components.</p>'+table(['Command','Result'],audit);
+ if(rolling)html+=observedPage(i);
+ if(!rolling&&d.elapsed)html+='<p>Interface counters sampled approximately '+esc(d.elapsed)+' seconds apart. No counters were cleared. Changes in totals and subcategories may describe the same events.</p>';
+ if(d.historyEnabled)html+='<p>Growth notes flag three successive increasing CPU, memory, session or disk readings spanning at least 10 percentage points. This is advisory and does not predict exhaustion.</p>';
+ if(d.historyEnabled)html+='<p>'+esc(previous?'Compared against '+previous.utc+' where compatible readings exist.':'No matching earlier assessment available.')+'</p>';
  html+='<h3>Assessment thresholds</h3>'+table(['Metric','Review from','Critical from'],[['CPU, sessions and storage','80%','95%'],['Memory','85%','95%']]);
  html+='<p class="small">These are screening thresholds. Confirm persistence and impact before remediation. Major or red alarms, critical environmental states, conflicting primary roles and confirmed down states on required links receive immediate attention. Other exceptions warrant review. Unknown means insufficient evidence or missing intent.</p><p class="small">Storage uses percentages supplied by Junos. Image and virtual mounts are shown separately from scored disks. Interface counts cover recognised physical, aggregate and management rows. Error totals are cumulative where requested.</p><p class="small">Alternate probes without membership evidence are informational when another topology is identified. No configuration, software support lifecycle, patch compliance, end-to-end service or failover testing is included. Confirm the expected topology separately.</p>';
  }
@@ -700,16 +1374,26 @@ for(let i=1;i<=6;i++){
 }
 }
 document.querySelector('main').innerHTML=html;
-document.title=(d.demo?'Sample | ':'')+(d.customer||d.device)+' | Junos health review';
+document.title=(d.demo?'Sample | ':'')+(d.customer||d.device)+' | Junos health review | Kubus Professional Services';
 document.documentElement.setAttribute('data-complete','yes');
 document.currentScript.remove();
 // Protect the UTF-8 document from Windows console code-page conversion.
 const utf8=new TextEncoder().encode('<!doctype html>\n'+document.documentElement.outerHTML);
 let binary='';
 for(let i=0;i<utf8.length;i+=16384)binary+=String.fromCharCode(...utf8.subarray(i,i+16384));
-const summary64=btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(record,null,2))));
+const summaryUtf8=new TextEncoder().encode(JSON.stringify(record,null,2));
+let summaryBinary='';
+for(let i=0;i<summaryUtf8.length;i+=16384)summaryBinary+=String.fromCharCode(...summaryUtf8.subarray(i,i+16384));
+const summary64=btoa(summaryBinary);
 const tip64=btoa(JSON.stringify(tips));
-document.body.textContent='TIPOPEN'+tip64+'TIPCLOSEMETAOPEN'+summary64+'METACLOSEJUNOSBEGIN'+btoa(binary)+'JUNOSEND';
+let history64='';
+if(d.historyEnabled&&series.length&&host&&model&&(!d.previous||past.length)){
+ const bytes=new TextEncoder().encode(JSON.stringify(historyData));
+ let bin='';
+ for(let i=0;i<bytes.length;i+=16384)bin+=String.fromCharCode(...bytes.subarray(i,i+16384));
+ history64=btoa(bin);
+}
+document.body.textContent='HISTORYOPEN'+history64+'HISTORYCLOSETIPOPEN'+tip64+'TIPCLOSEMETAOPEN'+summary64+'METACLOSEJUNOSBEGIN'+btoa(binary)+'JUNOSEND';
 </script></body></html>
 '@
 $pdfTemplate=@'
@@ -6196,6 +6880,11 @@ try {
     $print=Join-Path $work 'report.pdf'
     [IO.File]::WriteAllText($source,$template.Replace('PAYLOAD',$encoded))
     $dom=Invoke-ReportBrowser -Options @('--dump-dom',([uri]::new($source)).AbsoluteUri)
+    $historyBytes=$null
+    if ($useHistory) {
+        if ($dom -match 'HISTORYOPEN([A-Za-z0-9+/=]+)HISTORYCLOSETIPOPEN') { $historyBytes=[Convert]::FromBase64String($Matches[1]) }
+        else { Write-Warning 'No compatible history update. Check target identity, timestamps and returned metrics.' }
+    }
     if (!($dom -match 'TIPOPEN([a-zA-Z0-9+/=]+)TIPCLOSE')) { throw 'Missing rating labels.' }
     $tipBlock=$Matches[1]
     if (-not ($dom -match 'METAOPEN([a-zA-Z0-9+/=]+)METACLOSEJUNOSBEGIN')) { throw 'Summary unavailable.' }
@@ -6247,6 +6936,19 @@ try {
     } finally {
         if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
     }
+    if ($useHistory -and $historyBytes) {
+        $historyTemp=$historyFile+'.'+[guid]::NewGuid().ToString('N')
+        try {
+            $null=[IO.Directory]::CreateDirectory($historyDir)
+            [IO.File]::WriteAllBytes($historyTemp,$historyBytes)
+            if ([IO.File]::Exists($historyFile)) {
+                $backup=$historyTemp+'.bak'
+                [IO.File]::Replace($historyTemp,$historyFile,$backup)
+                [IO.File]::Delete($backup)
+            } else { [IO.File]::Move($historyTemp,$historyFile) }
+        } catch { Write-Warning "History could not be updated: $($_.Exception.Message)" }
+        finally { if ([IO.File]::Exists($historyTemp)) { [IO.File]::Delete($historyTemp) } }
+    }
     Write-Verbose "Executive summary saved to $summaryPath" 
     if ($KeepHtml) { [IO.File]::Copy($static,$web,[bool]$Force) }
 } finally {
@@ -6257,3 +6959,129 @@ try {
     if ([IO.Directory]::Exists($work)) { Write-Warning "Temporary report files remain in $work. Remove them manually." }
 }
 Get-Item -LiteralPath $pdf
+
+<#
+Offline PDF library notices
+pdf-lib/LICENSE.md
+MIT License
+
+Copyright (c) 2019 Andrew Dillon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@pdf-lib/standard-fonts/LICENSE.md
+MIT License
+
+Copyright (c) 2018 Andrew Dillon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+@pdf-lib/upng/LICENSE
+MIT License
+
+Copyright (c) 2017 Photopea
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+pako/LICENSE
+(The MIT License)
+
+Copyright (C) 2014-2017 by Vitaly Puzrin and Andrei Tuputcyn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+tslib/LICENSE.txt
+Copyright (c) Microsoft Corporation.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+tslib/CopyrightNotice.txt
+/*! *****************************************************************************
+Copyright (c) Microsoft Corporation.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+***************************************************************************** */
+
+
+#>
